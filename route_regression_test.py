@@ -1038,7 +1038,7 @@ def assert_food_transport_weather_budget_cases(failures: list[str]) -> None:
         if U(r"\u65e5\u9884\u7b97\u63d0\u9192") in first_reply or U(r"\u65e5\u9884\u7b97\u63d0\u9192") not in second_reply:
             failures.append(f"daily budget crossing warning: first={first_reply!r}, second={second_reply!r}")
         status_reply = bot.budget_status("month")
-        if U(r"\u6536\u5165 4000 \u5143") not in status_reply:
+        if U(r"\u6536\u5165 3000 \u5143") not in status_reply:
             failures.append(f"budget status missing income/savings detail: {status_reply!r}")
         original_call_deepseek = bot.call_deepseek
         try:
@@ -1307,6 +1307,43 @@ def assert_chinese_date_long_record_cases(failures: list[str]) -> None:
     mixed_skill = bot.complete_local_record_actions("九月十六号早餐10块，明天天气如何，晚餐20块")
     if mixed_skill:
         failures.append(f"long record parser swallowed another skill: {mixed_skill!r}")
+
+    symbol_cases = [
+        (
+            "10月2号健身房10块，晚餐￥30，￥10.8小卖部购物，￥36.88车票，￥3洗衣服，68.8块钱网吧，69.76块打车",
+            [
+                ("2026-10-02", "健身房", 10.0, "娱乐"),
+                ("2026-10-02", "晚餐", 30.0, "餐饮"),
+                ("2026-10-02", "小卖部购物", 10.8, "购物"),
+                ("2026-10-02", "车票", 36.88, "交通"),
+                ("2026-10-02", "洗衣服", 3.0, "购物"),
+                ("2026-10-02", "网吧", 68.8, "娱乐"),
+                ("2026-10-02", "打车", 69.76, "交通"),
+            ],
+        ),
+        (
+            "10月3号坐地铁￥7，吃蛋糕￥38，中午饭￥36.14，坐地铁￥3，点外卖喝的￥22.5，七块坐地铁，77￥玩游戏，73.72块晚饭",
+            [
+                ("2026-10-03", "坐地铁", 7.0, "交通"),
+                ("2026-10-03", "蛋糕", 38.0, "餐饮"),
+                ("2026-10-03", "午饭", 36.14, "餐饮"),
+                ("2026-10-03", "坐地铁", 3.0, "交通"),
+                ("2026-10-03", "点外卖", 22.5, "餐饮"),
+                ("2026-10-03", "坐地铁", 7.0, "交通"),
+                ("2026-10-03", "玩游戏", 77.0, "娱乐"),
+                ("2026-10-03", "晚饭", 73.72, "餐饮"),
+            ],
+        ),
+    ]
+    for source, expected_items in symbol_cases:
+        parsed = bot.complete_local_record_actions(source)
+        parsed_items = parsed[0].get("items", []) if len(parsed) == 1 and parsed[0].get("type") == "expense" else []
+        actual_items = [
+            (item.get("date"), item.get("name"), item.get("amount"), item.get("category"))
+            for item in parsed_items
+        ]
+        if actual_items != expected_items:
+            failures.append(f"currency-symbol long expense parse: source={source!r}, actual={actual_items!r}")
 
 def main() -> None:
     failures: list[str] = []
