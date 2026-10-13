@@ -1345,6 +1345,23 @@ def assert_chinese_date_long_record_cases(failures: list[str]) -> None:
         if actual_items != expected_items:
             failures.append(f"currency-symbol long expense parse: source={source!r}, actual={actual_items!r}")
 
+    amount_first_source = "早上9.9咖啡，早餐9.5，30中饭，19.9晚饭，4.9买水"
+    amount_first = bot.complete_local_record_actions(amount_first_source)
+    amount_first_items = amount_first[0].get("items", []) if len(amount_first) == 1 and amount_first[0].get("type") == "expense" else []
+    expected_amount_first = [
+        ("咖啡", 9.9, "餐饮"),
+        ("早餐", 9.5, "餐饮"),
+        ("中饭", 30.0, "餐饮"),
+        ("晚饭", 19.9, "餐饮"),
+        ("水", 4.9, "餐饮"),
+    ]
+    actual_amount_first = [
+        (item.get("name"), item.get("amount"), item.get("category"))
+        for item in amount_first_items
+    ]
+    if actual_amount_first != expected_amount_first:
+        failures.append(f"amount-first long expense parse: actual={actual_amount_first!r}")
+
 def main() -> None:
     failures: list[str] = []
     assert_route_cases(failures)
