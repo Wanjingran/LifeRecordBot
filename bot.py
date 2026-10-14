@@ -85,6 +85,20 @@ CHAT_WORDS = (
     "给我打气", "我该怎么办", "怎么办", "给点建议", "建议一下", "没事干", "不知道干嘛",
 )
 
+_LOG_STREAM = None
+
+
+def configure_runtime_streams() -> None:
+    """Keep pythonw output available without a separate launcher process."""
+    global _LOG_STREAM
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    _LOG_STREAM = (ROOT / "bot.log").open("a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _LOG_STREAM
+    if sys.stderr is None:
+        sys.stderr = _LOG_STREAM
+
 
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
@@ -5979,7 +5993,13 @@ def run_modern_telegram(config: dict, token: str) -> bool:
     except ImportError as exc:
         print(f"python-telegram-bot unavailable, using legacy polling: {exc}")
         return False
-    application = Application.builder().token(token).build()
+    builder = Application.builder().token(token)
+    # Match the Windows proxy used by the existing urllib integrations.
+    proxies = request.getproxies()
+    proxy = proxies.get("https") or proxies.get("http")
+    if proxy:
+        builder = builder.proxy(proxy).get_updates_proxy(proxy)
+    application = builder.build()
     application.bot_data["config"] = config
     application.bot_data["token"] = token
     application.add_handler(MessageHandler(filters.ALL, ptb_message_handler))
@@ -5989,7 +6009,7 @@ def run_modern_telegram(config: dict, token: str) -> bool:
         return False
     application.job_queue.run_repeating(ptb_schedule_handler, interval=5, first=0, name="liferecord-scheduler")
     print("LifeRecordBot started with python-telegram-bot and APScheduler.")
-    application.run_polling(allowed_updates=["message"], drop_pending_updates=False)
+    application.run_polling(allowed_updates=["message"], drop_pending_updates=False, bootstrap_retries=-1)
     return True
 
 
@@ -6026,6 +6046,7 @@ def run_legacy_polling(config: dict, token: str) -> None:
 
 
 def main() -> None:
+    configure_runtime_streams()
     mutex = acquire_single_instance_lock()
     if mutex is None:
         print("LifeRecordBot is already running. This duplicate instance will exit.")

@@ -1,11 +1,13 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-where python >nul 2>nul
-if errorlevel 1 (
-  echo Python was not found. Please install Python 3.11+ first.
-  echo Download: https://www.python.org/downloads/windows/
+set "ROOT=%~dp0"
+set "PYW=%ROOT%.venv\Scripts\pythonw.exe"
+if not exist "%PYW%" set "PYW=%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pythonw.exe"
+if not exist "%PYW%" for %%I in (pythonw.exe) do set "PYW=%%~$PATH:I"
+if not defined PYW (
+  echo Python was not found. Install Python or create .venv first.
   pause
   exit /b 1
 )
-python bot.py >> "%~dp0bot.log" 2>&1
+start "" /d "%ROOT%" "%PYW%" "%ROOT%bot.py"
+endlocal
