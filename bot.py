@@ -2749,6 +2749,32 @@ def period_summary(config: dict, period: str) -> str:
     return "\n".join(lines)
 
 
+def finance_text_reply(period: str) -> str:
+    start, end, title = period_range(period)
+    expense_rows = rows_between(EXPENSES_CSV, start, end)
+    income_rows = rows_between(INCOME_CSV, start, end)
+    expense_total = sum(safe_amount(row.get("amount")) for row in expense_rows)
+    income_total = sum(safe_amount(row.get("amount")) for row in income_rows)
+    lines = [f"{title}收支（{start.isoformat()} 至 {end.isoformat()}）"]
+    lines.append(f"开销：{expense_total:g} 元")
+    lines.append(f"收入：{income_total:g} 元")
+    lines.append(f"净额：{income_total - expense_total:g} 元")
+    expense_by_category = total_by(expense_rows, "category")
+    if expense_by_category:
+        lines.append("开销分类：")
+        for category, amount in sorted(expense_by_category.items(), key=lambda item: item[1], reverse=True)[:6]:
+            lines.append(f"- {category or '其他'}: {amount:g} 元")
+    if expense_rows:
+        lines.append("最近开销：")
+        for row in expense_rows[-8:]:
+            lines.append(f"- {row.get('date', '')} {row.get('item', '')} {safe_amount(row.get('amount')):g} 元 [{row.get('category', '')}]")
+    if income_rows:
+        lines.append("最近收入：")
+        for row in income_rows[-5:]:
+            lines.append(f"- {row.get('date', '')} {row.get('source', '')} {safe_amount(row.get('amount')):g} 元 [{row.get('category', '')}]")
+    return "\n".join(lines)
+
+
 def daily_report_kind_from_text(text: str) -> str | None:
     raw = text.strip().lower()
     if raw in {"/morning", "晨报", "早报", "每日晨报", "今日晨报"} or "晨报" in text or "早报" in text:
@@ -3592,7 +3618,7 @@ def expense_amount_match(text: str) -> re.Match | None:
         if re.match(r"\s*(?:年|月|日|号|点|时|分钟|分|小时|次|个|组|公里|km|kg|公斤)", tail, re.I):
             continue
         return match
-    for match in re.finditer(r"([零〇一二两三四五六七八九十百千万廿卅]+)\s*(?:元|块)", text):
+    for match in re.finditer(r"([零〇一二两三四五六七八九十百千万廿卅]+)\s*(?:元|块)(?:钱)?", text):
         value = chinese_number_to_int(match.group(1))
         if value is not None and value > 0:
             entity = EntitySpan(match.group(0), match.start(), match.end(), f"{value:g}", "money")
@@ -4471,8 +4497,8 @@ def split_intent_segments(text: str) -> list[str]:
     return [part.strip() for part in parts if part and part.strip()]
 
 
-def local_expense_item_from_segment(segment: str) -> dict | None:
-    if not has_expense_hint(segment):
+def local_expense_item_from_segment(segment: str, assume_expense: bool = False) -> dict | None:
+    if not assume_expense and not has_expense_hint(segment):
         return None
     match = expense_amount_match(segment)
     if not match:
@@ -4505,7 +4531,7 @@ def local_income_item_from_segment(segment: str) -> dict | None:
     return {"date": expense_record_date(segment), "source": source, "amount": amount, "category": normalize_income_category(source, "其他"), "note": ""}
 
 
-def local_record_actions_from_text(text: str) -> list[dict]:
+def local_record_actions_from_text(text: str, assume_expense: bool = False) -> list[dict]:
     expense_items = []
     income_items = []
     current_date = datetime.now().date().isoformat()
@@ -4519,7 +4545,7 @@ def local_record_actions_from_text(text: str) -> list[dict]:
         if income_item:
             income_item["date"] = current_date
             income_items.append(income_item)
-        expense_item = local_expense_item_from_segment(segment)
+        expense_item = None if income_item else local_expense_item_from_segment(segment, assume_expense=assume_expense)
         if expense_item:
             expense_item["date"] = current_date
             expense_items.append(expense_item)
@@ -4535,12 +4561,19 @@ def complete_local_record_actions(text: str) -> list[dict]:
     segments = split_intent_segments(text)
     if len(segments) < 2:
         return []
-    actions = local_record_actions_from_text(text)
+    batch_blockers = ("提醒", "闹钟", "待办", "任务", "天气", "下雨", "开会", "会议", "考试", "面试", "学习计划", "复习计划")
+    batch_expense_context = (
+        all(expense_amount_match(segment) for segment in segments)
+        and any(has_expense_hint(segment) for segment in segments)
+        and not any(has_income_hint(segment) for segment in segments)
+        and not any(word in text for word in batch_blockers)
+    )
+    actions = local_record_actions_from_text(text, assume_expense=batch_expense_context)
     parsed_count = sum(len(action.get("items") or []) for action in actions)
     record_segments = 0
     has_other_intent = False
     for segment in segments:
-        is_record = bool(expense_amount_match(segment) and (has_expense_hint(segment) or has_income_hint(segment)))
+        is_record = bool(expense_amount_match(segment) and (batch_expense_context or has_expense_hint(segment) or has_income_hint(segment)))
         if is_record:
             record_segments += 1
             continue
@@ -5423,6 +5456,80 @@ def pending_expense_or_time_store(state: dict) -> dict:
     return state.setdefault("pending_expense_or_time", {})
 
 
+def pending_finance_display_store(state: dict) -> dict:
+    return state.setdefault("pending_finance_display", {})
+
+
+def finance_display_request_period(text: str) -> str | None:
+    raw = text.strip()
+    finance_words = ("收支", "开销", "花销", "消费", "支出", "收入", "账单", "花费")
+    request_words = ("多少", "展示", "查看", "看看", "给我看", "统计", "情况", "汇总", "分析", "查一下")
+    category_words = ("餐饮", "交通", "购物", "居住", "娱乐", "医疗", "学习", "其他")
+    if not any(word in raw for word in finance_words) or not any(word in raw for word in request_words):
+        return None
+    if any(word in raw for word in category_words) and "收支" not in raw:
+        return None
+    month_match = re.search(r"(?<!\d)(\d{1,2})\s*月", raw)
+    if month_match and int(month_match.group(1)) != datetime.now().month:
+        return None
+    if month_match or any(word in raw for word in ("本月", "这个月", "这月", "月度")):
+        return "month"
+    return None
+
+
+def finance_text_requested(text: str) -> bool:
+    return any(word in text for word in ("文字", "文字版", "明细", "列表"))
+
+
+def queue_finance_display_choice(period: str, chat_id: int | None) -> str:
+    if chat_id is not None:
+        state = read_state()
+        pending_finance_display_store(state)[str(chat_id)] = {
+            "period": period,
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        set_pending_center(state, chat_id, "finance_display")
+        write_state(state)
+    return "你想怎么查看本月收支？\n1. 收支图\n2. 文字收支\n回复“图表”或“文字”；回复“不用”取消。"
+
+
+def handle_pending_finance_display(text: str, chat_id: int | None) -> str | dict | None:
+    if chat_id is None:
+        return None
+    state = read_state()
+    key = str(chat_id)
+    store = pending_finance_display_store(state)
+    item = store.get(key)
+    if not item:
+        return None
+    try:
+        created_at = datetime.strptime(item.get("created_at", ""), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        created_at = datetime.now()
+    if datetime.now() - created_at > timedelta(minutes=30):
+        store.pop(key, None)
+        clear_pending_center(state, chat_id, "finance_display")
+        write_state(state)
+        return None
+    stripped = text.strip()
+    if confirmation_intent(stripped).get("cancel"):
+        store.pop(key, None)
+        clear_pending_center(state, chat_id, "finance_display")
+        write_state(state)
+        return "好，这次不展示。"
+    chart_choices = {"1", "图", "图表", "收支图", "本月收支图", "看图"}
+    text_choices = {"2", "文字", "文字版", "文字收支", "明细", "列表"}
+    if stripped not in chart_choices and stripped not in text_choices:
+        return None
+    period = normalize_period(item.get("period"), "month")
+    store.pop(key, None)
+    clear_pending_center(state, chat_id, "finance_display")
+    write_state(state)
+    if stripped in chart_choices:
+        return finance_chart_reply(period)
+    return finance_text_reply(period)
+
+
 def explicit_currency_amount(text: str) -> bool:
     number = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万亿两廿卅点壹贰叁肆伍陆柒捌玖拾佰仟]+)"
     return bool(re.search(rf"(?:[¥￥]\s*{number}|{number}\s*[¥￥]|{number}\s*(?:元|块|圆)(?:钱)?|(?:人民币|rmb|cny)\s*{number})", text, re.I))
@@ -5658,6 +5765,8 @@ def active_pending_confirmation_kind(state: dict, chat_id: int | None) -> str | 
             return kind
         if kind == "expense_or_time" and pending_expense_or_time_store(state).get(key):
             return kind
+        if kind == "finance_display" and pending_finance_display_store(state).get(key):
+            return kind
     if note_pending_store(state).get(key):
         return "note"
     if pending_task_store(state).get(key):
@@ -5670,10 +5779,12 @@ def active_pending_confirmation_kind(state: dict, chat_id: int | None) -> str | 
         return "expense_amount"
     if pending_expense_or_time_store(state).get(key):
         return "expense_or_time"
+    if pending_finance_display_store(state).get(key):
+        return "finance_display"
     return None
 
 
-def handle_pending_confirmation_center(config: dict, text: str, chat_id: int | None) -> str | None:
+def handle_pending_confirmation_center(config: dict, text: str, chat_id: int | None) -> str | dict | None:
     if chat_id is None:
         return None
     state = read_state()
@@ -5714,6 +5825,8 @@ def handle_pending_confirmation_center(config: dict, text: str, chat_id: int | N
         return handle_pending_expense_amount(text, chat_id)
     if kind == "expense_or_time":
         return handle_pending_expense_or_time(text, chat_id)
+    if kind == "finance_display":
+        return handle_pending_finance_display(text, chat_id)
     return None
 
 def handle_text(config: dict, text: str, reply_context: str = "", chat_id: int | None = None) -> str | dict:
@@ -5834,6 +5947,12 @@ def handle_text(config: dict, text: str, reply_context: str = "", chat_id: int |
     period = summary_period_from_text(text)
     if period and not has_multi_intent_hint(text):
         return period_summary(config, period)
+
+    finance_display_period = finance_display_request_period(text)
+    if finance_display_period and not has_multi_intent_hint(text):
+        if finance_text_requested(text):
+            return finance_text_reply(finance_display_period)
+        return queue_finance_display_choice(finance_display_period, chat_id)
 
     view_action = view_action_from_text(text)
     if view_action and not has_multi_intent_hint(text):

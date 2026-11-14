@@ -1362,6 +1362,70 @@ def assert_chinese_date_long_record_cases(failures: list[str]) -> None:
     if actual_amount_first != expected_amount_first:
         failures.append(f"amount-first long expense parse: actual={actual_amount_first!r}")
 
+    cross_date_source = (
+        "11月10号¥16.9早餐，¥26.9购物，25.5中午吃饭，¥19.9晚餐，¥8.3买水，32.77块购物，"
+        "11月11号五块钱洗衣服，56块钱放纵餐，¥2.8买水，¥23.9买水果"
+    )
+    cross_date = bot.complete_local_record_actions(cross_date_source)
+    cross_date_items = cross_date[0].get("items", []) if len(cross_date) == 1 and cross_date[0].get("type") == "expense" else []
+    expected_cross_date = [
+        ("2026-11-10", "早餐", 16.9, "餐饮"),
+        ("2026-11-10", "购物", 26.9, "购物"),
+        ("2026-11-10", "饭", 25.5, "餐饮"),
+        ("2026-11-10", "晚餐", 19.9, "餐饮"),
+        ("2026-11-10", "水", 8.3, "餐饮"),
+        ("2026-11-10", "购物", 32.77, "购物"),
+        ("2026-11-11", "洗衣服", 5.0, "购物"),
+        ("2026-11-11", "放纵餐", 56.0, "餐饮"),
+        ("2026-11-11", "水", 2.8, "餐饮"),
+        ("2026-11-11", "水果", 23.9, "餐饮"),
+    ]
+    actual_cross_date = [
+        (item.get("date"), item.get("name"), item.get("amount"), item.get("category"))
+        for item in cross_date_items
+    ]
+    if actual_cross_date != expected_cross_date:
+        failures.append(f"cross-date long expense parse: actual={actual_cross_date!r}")
+
+
+def assert_finance_display_choice_cases(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        retarget_data_paths(Path(tmp))
+        bot.ensure_files()
+        config = {"deepseek_api_key": "", "deepseek_model": "", "default_city": ""}
+        today = bot.datetime.now().date()
+        bot.append_csv(bot.EXPENSES_CSV, [today.isoformat(), "早餐", "20", "餐饮", "", "2026-11-12 08:00:00", "finance-display-expense"])
+        bot.append_csv(bot.INCOME_CSV, [today.isoformat(), "工资", "100", "工资", "", "2026-11-12 09:00:00", "finance-display-income"])
+        original_chart_reply = bot.finance_chart_reply
+        bot.finance_chart_reply = lambda period: {"type": "photo", "photo": "chart.png", "caption": f"{period}-chart"}
+        try:
+            prompt = bot.handle_text(config, "我这个月的开销为多少", chat_id=1101)
+            if "收支图" not in str(prompt) or "文字收支" not in str(prompt):
+                failures.append(f"finance display prompt: {prompt!r}")
+            chart = bot.handle_text(config, "图表", chat_id=1101)
+            if not isinstance(chart, dict) or chart.get("type") != "photo" or chart.get("caption") != "month-chart":
+                failures.append(f"finance display chart choice: {chart!r}")
+
+            prompt = bot.handle_text(config, f"给我展示{today.month}月的开销", chat_id=1102)
+            text_reply = bot.handle_text(config, "文字", chat_id=1102)
+            if "开销：20 元" not in str(text_reply) or "收入：100 元" not in str(text_reply) or "净额：80 元" not in str(text_reply):
+                failures.append(f"finance display text choice: prompt={prompt!r}, reply={text_reply!r}")
+
+            direct_text = bot.handle_text(config, "给我看本月文字收支", chat_id=1103)
+            if "开销：20 元" not in str(direct_text) or "图表还是文字" in str(direct_text):
+                failures.append(f"finance display direct text: {direct_text!r}")
+
+            category_reply = bot.handle_text(config, "本月餐饮花了多少", chat_id=1104)
+            if "本月餐饮消费：20 元" not in str(category_reply):
+                failures.append(f"finance display category query should stay direct: {category_reply!r}")
+
+            bot.handle_text(config, "本月开销多少", chat_id=1105)
+            cancelled = bot.handle_text(config, "不用", chat_id=1105)
+            if "不展示" not in str(cancelled):
+                failures.append(f"finance display cancel: {cancelled!r}")
+        finally:
+            bot.finance_chart_reply = original_chart_reply
+
 def main() -> None:
     failures: list[str] = []
     assert_route_cases(failures)
@@ -1374,6 +1438,7 @@ def main() -> None:
     assert_incomplete_expense_confirmation_cases(failures)
     assert_expense_time_ambiguity_cases(failures)
     assert_chinese_date_long_record_cases(failures)
+    assert_finance_display_choice_cases(failures)
     assert_note_confirmation_cases(failures)
     assert_note_guard_cases(failures)
     assert_goal_tone_history_cases(failures)
