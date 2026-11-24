@@ -271,8 +271,9 @@ def tg_url(token: str, method: str) -> str:
     return f"https://api.telegram.org/bot{token}/{method}"
 
 
-def send_message(token: str, chat_id: int, text: str) -> None:
-    http_json(tg_url(token, "sendMessage"), {"chat_id": chat_id, "text": text[:3900]})
+def send_message(token: str, chat_id: int, text: str) -> int | None:
+    response = http_json(tg_url(token, "sendMessage"), {"chat_id": chat_id, "text": text[:3900]})
+    return safe_int((response.get("result") or {}).get("message_id")) or None
 
 
 def http_multipart(url: str, fields: dict, files: dict, timeout: int = 60) -> dict:
@@ -304,12 +305,13 @@ def http_multipart(url: str, fields: dict, files: dict, timeout: int = 60) -> di
         return json.loads(resp.read().decode("utf-8"))
 
 
-def send_photo(token: str, chat_id: int, photo_path: Path | str, caption: str = "") -> None:
-    http_multipart(
+def send_photo(token: str, chat_id: int, photo_path: Path | str, caption: str = "") -> int | None:
+    response = http_multipart(
         tg_url(token, "sendPhoto"),
         {"chat_id": chat_id, "caption": caption[:1000]},
         {"photo": Path(photo_path)},
     )
+    return safe_int((response.get("result") or {}).get("message_id")) or None
 
 
 def telegram_file_url(token: str, file_path: str) -> str:
@@ -1078,20 +1080,143 @@ def delete_record(request_data: dict) -> str:
             extra = f"\n同时删除目标进度 {logs} 条。"
     return "已删除：\n" + describe_deleted(kind, removed) + extra
 
-def delete_from_reply_context(reply_context: str) -> str | None:
-    if not reply_context:
+def record_id_snapshot() -> set[tuple[str, str]]:
+    snapshot = set()
+    for kind in record_kind_specs():
+        info = record_rows_info(kind)
+        if not info:
+            continue
+        for row in info["rows"]:
+            record_id = str(row.get("id") or "").strip()
+            if record_id:
+                snapshot.add((kind, record_id))
+    return snapshot
+
+
+def remember_message_record_batch(
+    chat_id: int | None,
+    source_message_id: int | None,
+    source_text: str,
+    reply_text: str,
+    references: list[tuple[str, str]],
+) -> str | None:
+    if chat_id is None or not references:
         return None
+    state = read_state()
+    batches = state.setdefault("message_record_batches", [])
+    token = uuid.uuid4().hex
+    batches.append({
+        "token": token,
+        "chat_id": str(chat_id),
+        "source_message_id": safe_int(source_message_id),
+        "response_message_ids": [],
+        "source_text": source_text,
+        "reply_text": reply_text,
+        "records": [{"kind": kind, "id": record_id} for kind, record_id in references],
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "deleted_at": "",
+    })
+    state["message_record_batches"] = batches[-300:]
+    write_state(state)
+    return token
+
+
+def bind_batch_response_messages(token: str | None, message_ids: list[int]) -> None:
+    if not token or not message_ids:
+        return
+    state = read_state()
+    for batch in reversed(state.get("message_record_batches") or []):
+        if batch.get("token") == token:
+            batch["response_message_ids"] = [safe_int(value) for value in message_ids if safe_int(value)]
+            write_state(state)
+            return
+
+
+def delete_message_record_batch(chat_id: int | None, reply_message_id: int | None) -> str | None:
+    if chat_id is None or not reply_message_id:
+        return None
+    state = read_state()
+    target = None
+    for batch in reversed(state.get("message_record_batches") or []):
+        if str(batch.get("chat_id") or "") != str(chat_id):
+            continue
+        message_ids = [safe_int(batch.get("source_message_id"))]
+        message_ids.extend(safe_int(value) for value in batch.get("response_message_ids") or [])
+        if safe_int(reply_message_id) in message_ids:
+            target = batch
+            break
+    if target is None:
+        return None
+    if target.get("deleted_at"):
+        return "这个对话框对应的记录已经全部撤销了。"
+    descriptions = []
+    for reference in target.get("records") or []:
+        kind = str(reference.get("kind") or "any")
+        record_id = str(reference.get("id") or "")
+        info = find_record_by_id(kind, record_id)
+        if not info:
+            continue
+        descriptions.append(describe_deleted(info["kind"], info["row"]))
+        delete_record({"type": "delete", "target": kind, "id": record_id})
+    target["deleted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    write_state(state)
+    if not descriptions:
+        return "这个对话框对应的记录已经全部撤销了。"
+    return f"已删除该对话框中的 {len(descriptions)} 条记录：\n" + "\n".join(descriptions)
+
+
+def delete_requests_from_reply_context(reply_context: str) -> list[dict]:
     lines = [line.strip() for line in reply_context.splitlines() if line.strip()]
-    candidates = [line.lstrip("- ").strip() for line in lines if line.lstrip().startswith("- ")]
-    if not candidates:
-        candidates = lines
-    for line in candidates:
+    record_lines = [line.lstrip("- ").strip() for line in lines if line.lstrip().startswith("- ")]
+    requests = []
+    if record_lines:
+        for line in record_lines:
+            parsed = parse_record_line_for_delete(line)
+            if parsed:
+                parsed["_quoted"] = True
+                requests.append(parsed)
+        return requests
+    actions = complete_local_record_actions(reply_context)
+    for action in actions:
+        kind = str(action.get("type") or "")
+        if kind not in {"expense", "income"}:
+            continue
+        for item in action.get("items") or []:
+            main = item.get("name") if kind == "expense" else item.get("source")
+            requests.append({
+                "type": "delete",
+                "target": kind,
+                "date": item.get("date", ""),
+                "query": main or "",
+                "amount": item.get("amount"),
+                "_quoted": True,
+            })
+    if requests:
+        return requests
+    for line in lines:
         parsed = parse_record_line_for_delete(line)
         if parsed:
             parsed["_quoted"] = True
-            result = delete_record(parsed)
-            if not result.startswith("没找到"):
-                return result
+            requests.append(parsed)
+    return requests
+
+
+def delete_from_reply_context(reply_context: str, chat_id: int | None = None, reply_message_id: int | None = None) -> str | None:
+    if not reply_context:
+        return None
+    batch_result = delete_message_record_batch(chat_id, reply_message_id)
+    if batch_result:
+        return batch_result
+    removed = []
+    for parsed in delete_requests_from_reply_context(reply_context):
+        result = delete_record(parsed)
+        if result.startswith("没找到"):
+            continue
+        detail = result.removeprefix("已删除：\n").strip()
+        if detail:
+            removed.append(detail)
+    if removed:
+        return f"已删除引用消息中的 {len(removed)} 条记录：\n" + "\n".join(removed)
     return "没有找到与引用消息对应的记录，可能它已被删除或内容发生了变化。你可以发送 /recent，再说“删除第几条”。"
 
 
@@ -3347,19 +3472,25 @@ def safe_user_reply_text(value) -> str:
     return text
 
 
-def send_reply(token: str, chat_id: int, reply) -> None:
+def send_reply(token: str, chat_id: int, reply) -> list[int]:
+    message_ids = []
     if isinstance(reply, dict) and reply.get("type") == "photo":
         caption = safe_user_reply_text(reply.get("caption", "")) if reply.get("caption") else ""
-        send_photo(token, chat_id, reply["photo"], caption)
-        return
+        message_id = send_photo(token, chat_id, reply["photo"], caption)
+        return [message_id] if message_id else []
     if isinstance(reply, dict) and reply.get("type") == "multi":
         for message in reply.get("messages") or []:
-            send_message(token, chat_id, safe_user_reply_text(message))
+            message_id = send_message(token, chat_id, safe_user_reply_text(message))
+            if message_id:
+                message_ids.append(message_id)
         for photo in reply.get("photos") or []:
             caption = safe_user_reply_text(photo.get("caption", "")) if photo.get("caption") else ""
-            send_photo(token, chat_id, photo["photo"], caption)
-        return
-    send_message(token, chat_id, safe_user_reply_text(reply))
+            message_id = send_photo(token, chat_id, photo["photo"], caption)
+            if message_id:
+                message_ids.append(message_id)
+        return message_ids
+    message_id = send_message(token, chat_id, safe_user_reply_text(reply))
+    return [message_id] if message_id else []
 def summary_period_from_text(text: str) -> str | None:
     summary_words = ("总结", "复盘", "回顾", "小结", "汇总", "报告")
     if text in {"/today", "今日总结", "今天总结", "今日复盘", "今天复盘", "今日回顾", "今天回顾"} or (any(word in text for word in summary_words) and any(word in text for word in ("今日", "今天", "本日"))):
@@ -5829,7 +5960,13 @@ def handle_pending_confirmation_center(config: dict, text: str, chat_id: int | N
         return handle_pending_finance_display(text, chat_id)
     return None
 
-def handle_text(config: dict, text: str, reply_context: str = "", chat_id: int | None = None) -> str | dict:
+def handle_text(
+    config: dict,
+    text: str,
+    reply_context: str = "",
+    chat_id: int | None = None,
+    reply_message_id: int | None = None,
+) -> str | dict:
     text = text.strip()
     if text in {"/start", "/help", "帮助"}:
         return "直接发记录或问题都可以：\n午饭 23，奶茶 15\n兼职收入 200\n每天学习python 15min\n我学习python学了10min\n7月12日妈妈生日，提前3天提醒\n明天早上8点提醒我起床\n添加待办 明天交作业\n记一下今天去了图书馆\n设置本月餐饮预算800\n本月生活费3000，计划省1000\n帮我把一周算法复习拆成计划\n本周娱乐花了多少\n我最近钱花哪了\n切换严格模式\n\n命令：\n/today 今日总结\n/week 本周总结\n/month 本月总结\n/year 今年总结\n/chart 本月收支图\n/chart year 今年收支图\n/morning 晨报\n/evening 晚报\n心情趋势\n/dates 查看重要事项\n/recent 查看最近记录\n/reminders 提醒列表\n/todo 今日任务\n/budget 预算情况\n/mood 倾诉/鼓励模式\n\n普通聊天不会自动记入生活事项；想记生活日志可以说：记一下……\n也可以直接发小票/支付截图；若电脑装了 OCR，会尝试自动记账。"
@@ -5842,7 +5979,7 @@ def handle_text(config: dict, text: str, reply_context: str = "", chat_id: int |
     # pending confirmations and AI routing so reminders/tasks can be removed reliably.
     if is_delete_request(text):
         if reply_context:
-            result = delete_from_reply_context(reply_context)
+            result = delete_from_reply_context(reply_context, chat_id, reply_message_id)
             if result:
                 return result
         parsed_delete = local_delete_action(text, chat_id)
@@ -6034,7 +6171,9 @@ def process_telegram_update(config: dict, token: str, update: dict) -> None:
     chat_id = chat.get("id")
     user_id = user.get("id")
     text = message.get("text") or ""
+    source_message_id = safe_int(message.get("message_id")) or None
     reply_message = message.get("reply_to_message") or {}
+    reply_message_id = safe_int(reply_message.get("message_id")) or None
     quote_data = message.get("quote") or {}
     reply_context = quote_data.get("text") or reply_message.get("text") or ""
     if not chat_id:
@@ -6045,9 +6184,11 @@ def process_telegram_update(config: dict, token: str, update: dict) -> None:
         return
     with DATA_LOCK:
         append_raw(update)
+        before_records = record_id_snapshot()
+        batch_token = None
         try:
             if text:
-                reply = handle_text(config, text, reply_context, chat_id)
+                reply = handle_text(config, text, reply_context, chat_id, reply_message_id)
             elif image_file_id_from_message(message):
                 reply = handle_photo_message(config, token, message, chat_id)
             else:
@@ -6063,11 +6204,18 @@ def process_telegram_update(config: dict, token: str, update: dict) -> None:
                 reply = append_first_daily_notice(latest_state, chat_id, reply)
             write_state(latest_state)
             sync_sqlite_records()
+            new_records = sorted(record_id_snapshot() - before_records)
+            if new_records:
+                reply_text = reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False, sort_keys=True)
+                batch_token = remember_message_record_batch(
+                    chat_id, source_message_id, text, reply_text, new_records,
+                )
         except Exception as exc:
             print(f"Message handling error: {type(exc).__name__}: {exc}")
             reply = BUG_FALLBACK_MESSAGE
     try:
-        send_reply(token, chat_id, reply)
+        response_message_ids = send_reply(token, chat_id, reply)
+        bind_batch_response_messages(batch_token, response_message_ids)
     except Exception as exc:
         print(f"Reply delivery error: {type(exc).__name__}: {exc}")
         try:

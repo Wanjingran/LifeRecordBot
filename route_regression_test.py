@@ -1071,6 +1071,52 @@ def assert_quote_delete_recent_cases(failures: list[str]) -> None:
         if not isinstance(reply, str) or "new-water" not in [row.get("id") for row in rows] or "已删除" in reply:
             failures.append(f"quote delete repeat should not remove similar record: reply={reply!r}, rows={rows!r}")
 
+    with tempfile.TemporaryDirectory() as tmp:
+        retarget_data_paths(Path(tmp))
+        bot.ensure_files()
+        created = bot.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for record_id, item, amount in (
+            ("legacy-batch-a", U(r"\u65e9\u9910"), "9.5"),
+            ("legacy-batch-b", U(r"\u5496\u5561"), "12.9"),
+        ):
+            bot.append_csv(bot.EXPENSES_CSV, ["2026-11-23", item, amount, U(r"\u9910\u996e"), "", created, record_id])
+        legacy_context = (
+            U(r"\u5df2\u8bb0\u5f55\u6d88\u8d39\uff1a") + "\n"
+            + U(r"- 2026-11-23 \u65e9\u9910 9.5 \u5143 [\u9910\u996e]") + "\n"
+            + U(r"- 2026-11-23 \u5496\u5561 12.9 \u5143 [\u9910\u996e]")
+        )
+        legacy_reply = bot.delete_from_reply_context(legacy_context)
+        legacy_rows = bot.read_csv_rows(bot.EXPENSES_CSV)
+        if "2" not in str(legacy_reply) or any(row.get("id") in {"legacy-batch-a", "legacy-batch-b"} for row in legacy_rows):
+            failures.append(f"legacy quoted batch delete all: reply={legacy_reply!r}, rows={legacy_rows!r}")
+
+        for record_id, item, amount in (
+            ("mapped-batch-a", U(r"\u4e2d\u9910"), "34.51"),
+            ("mapped-batch-b", U(r"\u665a\u9910"), "15.8"),
+            ("mapped-batch-c", U(r"\u6c34"), "8.3"),
+        ):
+            bot.append_csv(bot.EXPENSES_CSV, ["2026-11-23", item, amount, U(r"\u9910\u996e"), "", created, record_id])
+        first_token = bot.remember_message_record_batch(
+            501, 1001, "source one", "reply one",
+            [("expense", "mapped-batch-a"), ("expense", "mapped-batch-b")],
+        )
+        bot.bind_batch_response_messages(first_token, [2001])
+        second_token = bot.remember_message_record_batch(
+            501, 1002, "source two", "reply two", [("expense", "mapped-batch-c")],
+        )
+        bot.bind_batch_response_messages(second_token, [2002])
+        first_reply = bot.delete_from_reply_context("reply one", 501, 2001)
+        repeated_reply = bot.delete_from_reply_context("reply one", 501, 2001)
+        middle_rows = bot.read_csv_rows(bot.EXPENSES_CSV)
+        if "2" not in str(first_reply) or "已经全部撤销" not in str(repeated_reply):
+            failures.append(f"mapped quoted batch response: first={first_reply!r}, repeat={repeated_reply!r}")
+        if any(row.get("id") in {"mapped-batch-a", "mapped-batch-b"} for row in middle_rows) or not any(row.get("id") == "mapped-batch-c" for row in middle_rows):
+            failures.append(f"mapped quoted batch isolation: rows={middle_rows!r}")
+        second_reply = bot.delete_from_reply_context("source two", 501, 1002)
+        final_rows = bot.read_csv_rows(bot.EXPENSES_CSV)
+        if "1" not in str(second_reply) or any(row.get("id") == "mapped-batch-c" for row in final_rows):
+            failures.append(f"second quoted batch delete: reply={second_reply!r}, rows={final_rows!r}")
+
 def assert_undo_and_error_fallback_cases(failures: list[str]) -> None:
     undo_words = ["撤销", "撤回上一条", "清除这条记录", "作废提醒", "删去待办", "不要这个任务了"]
     for phrase in undo_words:
