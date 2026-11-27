@@ -1319,6 +1319,12 @@ def assert_expense_time_ambiguity_cases(failures: list[str]) -> None:
         finally:
             bot.call_deepseek = original_call_deepseek
 def assert_chinese_date_long_record_cases(failures: list[str]) -> None:
+    for text in ("¥9.9咖啡、¥9.5早餐", "¥9.9咖啡，¥9.5早餐", "¥9.9咖啡、¥9.5早餐，五块钱洗衣服"):
+        actions = bot.complete_local_record_actions(text)
+        items = actions[0].get("items", []) if len(actions) == 1 else []
+        expected = 3 if "洗衣服" in text else 2
+        if len(items) != expected or [item.get("amount") for item in items[:2]] != [9.9, 9.5]:
+            failures.append(f"expense punctuation split: {text!r}, items={items!r}")
     year = bot.datetime.now().year
     expected = f"{year}-09-15"
     for source in ("九月十五号晚餐14.9", "九月15号晚餐14.9", "9月十五号晚餐14.9"):

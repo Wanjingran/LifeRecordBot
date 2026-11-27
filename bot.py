@@ -4624,7 +4624,7 @@ def local_simple_income_parse(text: str) -> dict | None:
 def split_intent_segments(text: str) -> list[str]:
     parts = []
     for sentence in semantic_sentences(text):
-        parts.extend(re.split(r"[，,。；;\n]+|(?:然后|顺便|另外|还有|并且|同时)", sentence))
+        parts.extend(re.split(r"[，,、。；;\n]+|(?:然后|顺便|另外|还有|并且|同时)", sentence))
     return [part.strip() for part in parts if part and part.strip()]
 
 
