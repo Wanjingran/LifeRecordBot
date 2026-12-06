@@ -4309,13 +4309,20 @@ def weather_week_reply(display_city: str, daily: dict) -> str:
     return "\n".join(lines)
 
 
+def weather_http_json(url: str) -> dict:
+    try:
+        return http_json(url, timeout=5)
+    except (error.URLError, TimeoutError, OSError):
+        return http_json(url, timeout=8)
+
+
 def weather_answer(config: dict, text: str) -> str:
     city = extract_city(config, text)
     if not city:
         return "你还没设置默认城市。请在 config.json 里加一行，例如：\n\"default_city\": \"杭州\"\n然后重启机器人。也可以直接问：杭州今晚会下雨吗"
     geo_params = urlencode({"name": city, "count": 1, "language": "zh", "format": "json"})
     try:
-        geo = http_json(f"https://geocoding-api.open-meteo.com/v1/search?{geo_params}", timeout=5)
+        geo = weather_http_json(f"https://geocoding-api.open-meteo.com/v1/search?{geo_params}")
     except Exception as exc:
         print(f"Weather geocoding error: {type(exc).__name__}: {exc}")
         return "天气位置查询暂时失败，请稍后再试。"
@@ -4336,7 +4343,7 @@ def weather_answer(config: dict, text: str) -> str:
         "timezone": "auto",
     })
     try:
-        data = http_json(f"https://api.open-meteo.com/v1/forecast?{forecast_params}", timeout=5)
+        data = weather_http_json(f"https://api.open-meteo.com/v1/forecast?{forecast_params}")
     except Exception as exc:
         print(f"Weather forecast error: {type(exc).__name__}: {exc}")
         return f"{display_city}天气查询暂时失败，请稍后再试。"
