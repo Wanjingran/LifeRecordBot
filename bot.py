@@ -272,7 +272,7 @@ def tg_url(token: str, method: str) -> str:
 
 
 def send_message(token: str, chat_id: int, text: str) -> int | None:
-    response = http_json(tg_url(token, "sendMessage"), {"chat_id": chat_id, "text": text[:3900]})
+    response = http_json(tg_url(token, "sendMessage"), {"chat_id": chat_id, "text": text[:3900]}, timeout=10)
     return safe_int((response.get("result") or {}).get("message_id")) or None
 
 
@@ -4315,9 +4315,10 @@ def weather_answer(config: dict, text: str) -> str:
         return "你还没设置默认城市。请在 config.json 里加一行，例如：\n\"default_city\": \"杭州\"\n然后重启机器人。也可以直接问：杭州今晚会下雨吗"
     geo_params = urlencode({"name": city, "count": 1, "language": "zh", "format": "json"})
     try:
-        geo = http_json(f"https://geocoding-api.open-meteo.com/v1/search?{geo_params}", timeout=20)
+        geo = http_json(f"https://geocoding-api.open-meteo.com/v1/search?{geo_params}", timeout=5)
     except Exception as exc:
-        return f"天气位置查询暂时失败：{exc}\n你可以稍后再试，或直接指定城市，例如：深圳明天天气如何"
+        print(f"Weather geocoding error: {type(exc).__name__}: {exc}")
+        return "天气位置查询暂时失败，请稍后再试。"
     results = geo.get("results") or []
     if not results:
         return f"没查到“{city}”的天气位置。你可以换个更明确的城市名，例如：深圳明天天气如何"
@@ -4335,9 +4336,10 @@ def weather_answer(config: dict, text: str) -> str:
         "timezone": "auto",
     })
     try:
-        data = http_json(f"https://api.open-meteo.com/v1/forecast?{forecast_params}", timeout=20)
+        data = http_json(f"https://api.open-meteo.com/v1/forecast?{forecast_params}", timeout=5)
     except Exception as exc:
-        return f"{display_city}天气查询暂时失败：{exc}\n可能是天气服务短暂不可用，稍后再问我一次。"
+        print(f"Weather forecast error: {type(exc).__name__}: {exc}")
+        return f"{display_city}天气查询暂时失败，请稍后再试。"
 
     mode = weather_query_mode(text)
     daily = data.get("daily") or {}
