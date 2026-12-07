@@ -3735,6 +3735,12 @@ def has_amount(text: str) -> bool:
 
 def expense_amount_match(text: str) -> re.Match | None:
     """Find a monetary amount without treating dates, times, or quantities as money."""
+    small_money = re.search(r"([零〇一二两三四五六七八九十\d]+)\s*(?:毛|角)(?:钱)?", text)
+    if small_money:
+        number = small_money.group(1)
+        value = int(number) if number.isdigit() else chinese_number_to_int(number)
+        if value is not None and value > 0:
+            return EntityMatch(EntitySpan(small_money.group(0), small_money.start(), small_money.end(), f"{value / 10:g}", "money"))
     date_spans = [
         match.span()
         for match in re.finditer(

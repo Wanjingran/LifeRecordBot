@@ -1319,6 +1319,11 @@ def assert_expense_time_ambiguity_cases(failures: list[str]) -> None:
         finally:
             bot.call_deepseek = original_call_deepseek
 def assert_chinese_date_long_record_cases(failures: list[str]) -> None:
+    source = "¥8.9咖啡，¥9.5早饭，三毛打印，38.51块中饭，31.8元晚饭，8.3买水，购物两块"
+    actions = bot.complete_local_record_actions(source)
+    items = actions[0].get("items", []) if len(actions) == 1 else []
+    if [item.get("amount") for item in items] != [8.9, 9.5, 0.3, 38.51, 31.8, 8.3, 2.0]:
+        failures.append(f"small currency batch parsing: {items!r}")
     for text in ("¥9.9咖啡、¥9.5早餐", "¥9.9咖啡，¥9.5早餐", "¥9.9咖啡、¥9.5早餐，五块钱洗衣服"):
         actions = bot.complete_local_record_actions(text)
         items = actions[0].get("items", []) if len(actions) == 1 else []
