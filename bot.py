@@ -4323,6 +4323,8 @@ def weather_http_json(url: str) -> dict:
 
 
 def weather_answer(config: dict, text: str) -> str:
+    if text == "今天的天气怎么样" and "_scheduled_weather" in config:
+        return config["_scheduled_weather"]
     city = extract_city(config, text)
     if not city:
         return "你还没设置默认城市。请在 config.json 里加一行，例如：\n\"default_city\": \"杭州\"\n然后重启机器人。也可以直接问：杭州今晚会下雨吗"
@@ -6240,9 +6242,26 @@ def process_telegram_update(config: dict, token: str, update: dict) -> None:
 
 
 def run_scheduled_dispatch(config: dict, token: str) -> None:
+    report_config = config
+    with DATA_LOCK:
+        state = read_state()
+        now = datetime.now()
+        targets = daily_report_targets(state, config)
+        sent = state.get("daily_reports_sent") or {}
+        report_due = config.get("daily_reports_enabled", True) and any(
+            report_time_in_window(now, config.get(key), default, window)
+            and any((sent.get(str(chat_id)) or {}).get(kind) != now.date().isoformat() for chat_id in targets)
+            for kind, key, default, window in (
+                ("morning", "morning_report_time", "08:00", 120),
+                ("evening", "evening_report_time", "22:30", 150),
+            )
+        )
+    if report_due and config.get("default_city"):
+        report_config = dict(config)
+        report_config["_scheduled_weather"] = weather_answer(config, "今天的天气怎么样")
     with DATA_LOCK:
         dispatch_due_reminders(token)
-        dispatch_daily_reports(token, config)
+        dispatch_daily_reports(token, report_config)
         dispatch_goal_reminders(token, config)
         sync_sqlite_records()
 
@@ -6269,30 +6288,50 @@ async def ptb_error_handler(update, context) -> None:
     print(f"Telegram runtime error: {type(context.error).__name__}: {context.error}")
 
 
+def current_telegram_proxy() -> str:
+    proxies = request.getproxies()
+    return str(proxies.get("https") or proxies.get("http") or "")
+
+
+async def ptb_proxy_monitor(context) -> None:
+    application = context.application
+    if current_telegram_proxy() != application.bot_data.get("telegram_proxy", ""):
+        print("Telegram system proxy changed; reconnecting.")
+        application.bot_data["reconnect_for_proxy"] = True
+        application.stop_running()
+
+
 def run_modern_telegram(config: dict, token: str) -> bool:
     try:
         from telegram.ext import Application, MessageHandler, filters
+        from telegram.error import NetworkError
     except ImportError as exc:
         print(f"python-telegram-bot unavailable, using legacy polling: {exc}")
         return False
-    builder = Application.builder().token(token)
-    # Match the Windows proxy used by the existing urllib integrations.
-    proxies = request.getproxies()
-    proxy = proxies.get("https") or proxies.get("http")
-    if proxy:
-        builder = builder.proxy(proxy).get_updates_proxy(proxy)
-    application = builder.build()
-    application.bot_data["config"] = config
-    application.bot_data["token"] = token
-    application.add_handler(MessageHandler(filters.ALL, ptb_message_handler))
-    application.add_error_handler(ptb_error_handler)
-    if application.job_queue is None:
-        print("Telegram JobQueue unavailable, using legacy polling.")
-        return False
-    application.job_queue.run_repeating(ptb_schedule_handler, interval=5, first=0, name="liferecord-scheduler")
-    print("LifeRecordBot started with python-telegram-bot and APScheduler.")
-    application.run_polling(allowed_updates=["message"], drop_pending_updates=False, bootstrap_retries=-1)
-    return True
+    while True:
+        builder = Application.builder().token(token)
+        proxy = current_telegram_proxy()
+        if proxy:
+            builder = builder.proxy(proxy).get_updates_proxy(proxy)
+        application = builder.build()
+        application.bot_data.update({"config": config, "token": token, "telegram_proxy": proxy})
+        application.add_handler(MessageHandler(filters.ALL, ptb_message_handler))
+        application.add_error_handler(ptb_error_handler)
+        if application.job_queue is None:
+            print("Telegram JobQueue unavailable, using legacy polling.")
+            return False
+        application.job_queue.run_repeating(ptb_schedule_handler, interval=5, first=0, name="liferecord-scheduler")
+        application.job_queue.run_repeating(ptb_proxy_monitor, interval=30, first=30, name="liferecord-proxy-monitor")
+        print(f"LifeRecordBot starting Telegram polling; system proxy {'enabled' if proxy else 'disabled'}.")
+        try:
+            application.run_polling(allowed_updates=["message"], drop_pending_updates=False, bootstrap_retries=0, close_loop=False)
+        except NetworkError as exc:
+            print(f"Telegram startup network error: {type(exc).__name__}; retrying in 15 seconds.")
+            time.sleep(15)
+            continue
+        if not application.bot_data.get("reconnect_for_proxy"):
+            return True
+        print("Rebuilding Telegram connection after proxy change.")
 
 
 def run_legacy_polling(config: dict, token: str) -> None:
